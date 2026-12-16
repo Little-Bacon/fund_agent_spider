@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store
+
+# Generated reports and local data
+report/
+result/
+*.db
