@@ -8,3 +8,8 @@ __pycache__/
 report/
 result/
 *.db
+
+# Private FundDesk portfolio, settings and SQLite sidecars
+.local/
+*.db-*
+.venv/

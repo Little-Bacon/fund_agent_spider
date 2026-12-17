@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>知基 · 我的基金研究台</title>
+<meta name="theme-color" content="#0a8272">
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css">
+<script defer src="/desk.js"></script>
+</head>
+<body>
+<header>
+  <div class="wrap header">
+    <a class="brand" href="#home"><img src="/logo.svg" alt="" width="36" height="36">知基</a>
+    <nav id="nav" aria-label="主导航"></nav>
+    <div class="tools">
+      <button id="sync" data-act="refresh" title="立即更新净值与新闻"></button>
+      <span class="divider"></span>
+      <button data-act="reports" title="研判日报" aria-label="研判日报" class="icon-btn" id="reports"></button>
+      <button data-act="settings" title="偏好设置" aria-label="偏好设置" class="icon-btn" id="settings"></button>
+    </div>
+  </div>
+</header>
+<main id="app" class="wrap">
+  <div class="empty">正在读取本地数据…</div>
+</main>
+<footer class="wrap">知基 · 仅供研究与学习，历史表现不代表未来收益。申赎规则以基金公告及销售平台为准。</footer>
+<dialog id="modal" aria-labelledby="modal-title"></dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

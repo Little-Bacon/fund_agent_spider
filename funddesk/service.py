@@ -1,0 +1,221 @@
+"""Local fund monitor, refresh worker and point-in-time daily notes."""
+
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+
+from . import market, news
+from .analysis import analyze, daily_plan
+from .calendar import calendar, due_slot, now
+from .store import RISK, get, put
+
+
+def dashboard(store, at):
+    clock = calendar(at)
+    funds, meta, reports = store.read_all()
+    risk = meta.get("risk", "balanced")
+    articles = [*meta.get("manual", []), *meta.get("news", [])]
+    articles = {i["title"]: i for i in reversed(articles) if i["date"] <= clock["today"]}
+    articles = sorted(articles.values(), key=lambda i: i["date"], reverse=True)
+    since = str(at.date() - timedelta(days=6))
+    recent = [i for i in articles if i["date"] >= since]
+    total = cost = count = missing = delayed = 0
+    for f in funds:
+        quote = f.pop("quote") or {}
+        history = [i for i in quote.get("history", []) if i["date"] <= clock["today"]]
+        latest = history[-1] if history else {}
+        stale = not latest or latest["date"] < clock["expected"]
+        estimate = quote.get("estimate")
+        if estimate and (clock["status"] != "交易中" or
+                         not (at - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M") <=
+                         estimate["time"] <= at.strftime("%Y-%m-%d %H:%M")):
+            estimate = None
+        f.update(name=quote.get("name") or f["code"], history=history, latest=latest,
+                 estimate=estimate, source=quote.get("source", ""), stale=stale,
+                 value=None, profit=None, weight=None)
+        pos = f["position"]
+        if pos:
+            count += 1
+            if not latest or latest["date"] < pos["bought"]:
+                missing += 1
+                continue
+            delayed += int(stale)
+            f["value"] = latest["nav"] * pos["shares"]
+            basis = pos["cost"] * pos["shares"]
+            f["profit"] = f["value"] - basis
+            total += f["value"]
+            cost += basis
+    for f in funds:
+        if f["value"] is not None and not (missing or delayed) and total:
+            f["weight"] = f["value"] / total * 100
+        f["related"] = news.related(f["name"], recent)
+        notice = news.dealing_notice(f["name"], f["code"], recent)
+        if notice:
+            f["related"] = [notice, *[i for i in f["related"] if i != notice][:2]]
+        f["analysis"] = analyze(f["history"], f["position"], f["weight"],
+                                risk, f["stale"], f["related"])
+        if notice and not f["stale"]:
+            f["analysis"].update(action="核对公告", tone="wait",
+                                 summary="近期标题提到本基金与交易限制，请先查阅原文和最新公告。")
+        # A missing valuation can make other holdings look artificially concentrated.
+        if (missing or delayed) and not f["stale"] and (f["position"] or f["analysis"]["tone"] == "buy"):
+            message = "部分持仓净值缺失或滞后，先核对组合。"
+            if f["analysis"]["tone"] == "sell":
+                message += f["analysis"]["summary"]
+            f["analysis"].update(tone="wait", action="核对持仓", summary=message)
+    return dict(clock=clock, risk=risk, auto=meta.get("auto", True),
+                updated=meta.get("updated"), failed=meta.get("failed", 0), news_error=meta.get("news_error"),
+                funds=funds, plan=daily_plan(funds), articles=articles, recent=len(recent), reports=reports,
+                portfolio=dict(count=count, missing=missing, delayed=delayed, total=total,
+                               cost=cost, profit=total-cost))
+
+
+def report(data):
+    clock = data["clock"]
+    p = data["portfolio"]
+    lines = [f"# 知基 · 每日研判  {clock['today']}  {clock['time']}（北京时间）", "",
+             f"参考档位 {RISK[data['risk']]} · 下次决策日 {clock['target']} · 建议 14:30 复核",
+             "普通场外基金通常在开放日 15:00 截止。以基金公告与销售平台为准。",
+             "规则分析供学习，无法保证收益。过期净值不产生买卖提示。", ""]
+    plan = data["plan"]
+    focus = next((f for f in data["funds"] if f["code"] == plan["code"]), None)
+    lines.extend(["## 每日计划", plan["reason"]])
+    if focus:
+        lines.append(f"优先复核 {focus['name']}（{focus['code']}）· {focus['analysis']['action']}")
+    lines.append("")
+    if p["count"]:
+        lines += [f"已录入 {p['count']} 只，已知市值 ¥{p['total']:,.2f}，浮动盈亏 ¥{p['profit']:+,.2f}。",
+                  f"缺净值 {p['missing']} 只，净值滞后 {p['delayed']} 只。", ""]
+    for f in data["funds"]:
+        a = f["analysis"]
+        h = f["latest"]
+        lines += [f"## {f['name']}（{f['code']}）· {a['action']}",
+                  f"{h['date']} 单位净值 {h['nav']:.4f}" if h else "暂无净值",
+                  "", a["summary"], *["- " + r for r in a["reasons"]],
+                  "- 入场条件　" + a["entry"], "- 退出条件　" + a["exit"],
+                  "- " + a["caution"]]
+        if f["related"]:
+            i = f["related"][0]
+            lines.append(f"- {i['source']} {i['date']} {i['url']}")
+        lines.append("")
+    lines += ["## 近七天财经要闻", ""]
+    for i in data["articles"][:min(data["recent"], 8)]:
+        lines += [f"- {i['date']} {i['source']} · {i['title']}  {i['url']}", "  " + i["explanation"]]
+    return "\n".join(lines)
+
+
+class Monitor:
+    """At most two network requests at once. Never block a page load on the feed."""
+    def __init__(self, store, offline=False):
+        self.store = store
+        self.offline = offline
+        self.lock = threading.Lock()
+        self.pending = set()
+        self.progress = dict(busy=False, total=0, done=0, offline=offline, version=0)
+
+    def status(self):
+        with self.lock:
+            return self.progress.copy()
+
+    def changed(self):
+        with self.lock:
+            self.progress["version"] += 1
+
+    def refresh(self, code=None, slot=None):
+        if self.offline:
+            return
+        with self.lock:
+            if self.progress["busy"]:
+                if code:
+                    self.pending.add(code)
+                return
+            self.progress.update(busy=True, done=0, total=0)
+            threading.Thread(target=self._run, args=(code, slot), daemon=True).start()
+
+    def _one(self, code):
+        success = False
+        try:
+            if code:
+                quote = market.fetch(code)
+                self.store.save_quote(code, quote)
+            else:
+                articles = news.fetch()
+                if not articles:
+                    raise ValueError("暂无报道")
+                with self.store.connect() as db:
+                    put(db, "news", articles)
+                    put(db, "news_error", False)
+            success = True
+        except Exception as exc:
+            logging.warning("Refresh failed for %s (%s)", code or "news", type(exc).__name__)
+            with self.store.connect() as db:
+                if code:
+                    msg = str(exc) if type(exc) is ValueError else "数据源暂时不可用"
+                    db.execute("UPDATE funds SET error=? WHERE code=?", (msg, code))
+                else:
+                    put(db, "news_error", True)
+        finally:
+            with self.lock:
+                self.progress["done"] += 1
+        time.sleep(0.25)
+        return success
+
+    def _run(self, code, slot):
+        try:
+            if code:
+                jobs = [code]
+            else:
+                with self.store.connect() as db:
+                    jobs = [None, *(r[0] for r in db.execute(
+                        "SELECT code FROM funds ORDER BY position IS NULL, rowid"))]
+            with self.lock:
+                self.progress["total"] = len(jobs)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                successes = list(pool.map(self._one, jobs))
+            if not code:
+                finished = now()
+                with self.store.connect() as db:
+                    put(db, "failed", successes.count(False))
+                    if any(successes):
+                        put(db, "updated", finished.strftime("%Y-%m-%d %H:%M"))
+                # Archive the first scheduled afternoon review only. Later manual
+                # refreshes cannot overwrite what the user saw at decision time.
+                if slot == f"{finished.date()} 14:30" and any(successes[1:]):
+                    self.store.save_report(str(finished.date()), report(dashboard(self.store, finished)))
+                if slot:
+                    with self.store.connect() as db:
+                        # One automatic retry if the entire quote feed was unreachable.
+                        if len(jobs) > 1 and not any(successes[1:]) and get(db, "retry_slot") != slot:
+                            put(db, "retry_slot", slot)
+                            put(db, "retry_after", finished.timestamp() + 300)
+                        else:
+                            put(db, "slot", slot)
+        except Exception:
+            logging.exception("Worker failed")
+        finally:
+            with self.lock:
+                self.progress["busy"] = False
+                self.progress["version"] += 1
+                extra = self.pending.pop() if self.pending else None
+            if extra:
+                self.refresh(extra)
+
+    def tick(self):
+        if self.offline or self.status()["busy"]:
+            return
+        slot = due_slot(now())
+        with self.store.connect() as db:
+            if get(db, "retry_slot") == slot and now().timestamp() < get(db, "retry_after", 0):
+                return
+            if get(db, "auto", True) and get(db, "slot") != slot:
+                self.refresh(slot=slot)
+
+    def run_schedule(self):
+        while True:
+            try:
+                self.tick()
+            except Exception:
+                logging.exception("Schedule check failed")
+            time.sleep(30)
