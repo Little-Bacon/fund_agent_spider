@@ -5,7 +5,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -130,24 +130,42 @@ class AssistantTests(unittest.TestCase):
         self.client.close.assert_called_once()
 
     def test_automatic_slots_preview_and_weekend_deduplication(self):
-        self.bot.tick(AT.replace(hour=8, minute=14))
+        for hour, minute in ((8, 15), (10, 0), (14, 19)):
+            self.bot.tick(AT.replace(hour=hour, minute=minute))
         self.thread.assert_not_called()
-        morning = AT.replace(hour=8, minute=15)
-        self.bot.tick(morning)
-        self.assertEqual(self.finish()["kind"], "morning")
-        self.bot.tick(morning.replace(hour=11))
         self.bot.start(dict(kind="decision"), AT.replace(minute=19))
         preview = self.finish()
         self.bot.tick(AT.replace(minute=20))
         decision = self.finish()
         self.assertEqual(decision["kind"], "decision")
         self.assertNotEqual(preview["slot"], decision["slot"])
-        self.bot.tick(AT)
-        self.bot.tick(AT + DAY)
-        self.assertEqual(self.finish()["kind"], "weekly")
-        self.bot.tick(AT + 2 * DAY)
+        for offset, kind in ((1, "weekly"), (2, "decision")):
+            day = AT + offset * DAY
+            self.bot.tick(day.replace(hour=10))
+            self.bot.tick(day.replace(minute=19))
+            self.assertIsNone(self.bot.active)
+            self.bot.tick(day.replace(minute=20))
+            self.assertEqual(self.finish()["kind"], kind)
+            self.bot.tick(day)
+            self.bot.tick(day.replace(hour=21))
         self.assertIsNone(self.bot.active)
         self.assertEqual(self.budget()["calls"], 4)
+
+    def test_beijing_trigger_and_missed_window_across_timezones(self):
+        # A UTC server and a client in California must use the same Beijing edition.
+        utc = datetime(2026, 11, 27, 6, 20, tzinfo=timezone.utc)
+        self.bot.tick(utc - timedelta(seconds=1))
+        self.assertIsNone(self.bot.active)
+        self.bot.tick(utc.astimezone(timezone(-timedelta(hours=8))))
+        run = self.finish()
+        self.assertEqual(run["stamp"], "2026-11-27 14:20:00")
+        self.assertEqual(run["slot"], "2026-11-27-decision")
+        self.bot.tick(utc + timedelta(minutes=10))
+        self.bot.tick(utc + DAY + timedelta(minutes=35))
+        self.bot.tick(utc.replace(hour=14))
+        self.assertIsNone(self.bot.active)
+        self.assertEqual(self.budget()["calls"], 1)
+        self.assertEqual(self.budget(utc.replace(day=30, hour=16))["month"], "2026-12")
 
     def test_local_mode_missing_key_permissions_and_validation(self):
         disabled = agent.Assistant(self.store, False, Mock())
@@ -177,9 +195,9 @@ class AssistantTests(unittest.TestCase):
         self.thread.assert_not_called()
         self.https.assert_not_called()
 
-    def test_preview_cannot_block_the_regular_morning_or_weekend_report(self):
-        for kind, early, due in (("morning", AT.replace(hour=7), AT.replace(hour=8)),
-                                 ("weekly", AT, (AT + DAY).replace(hour=10))):
+    def test_preview_cannot_block_the_regular_daily_or_weekend_report(self):
+        for kind, early, due in (("decision", AT.replace(hour=7), AT),
+                                 ("weekly", (AT + DAY).replace(hour=10), AT + DAY)):
             self.bot.start(dict(kind=kind), early)
             preview = self.finish()
             self.assertTrue(preview["slot"].endswith("-preview"))

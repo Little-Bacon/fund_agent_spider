@@ -32,10 +32,10 @@ def article(title, day=TODAY, excerpt=""):
                             url="https://example.org/reading"))
 
 
-def snapshot(funds=(), articles=()):
+def snapshot(funds=(), articles=(), at=AT):
     store = Mock()
     store.read_all.return_value = (list(funds), {"news": list(articles)}, [])
-    return dashboard(store, AT)
+    return dashboard(store, at)
 
 
 def rows(data, table):
@@ -43,6 +43,50 @@ def rows(data, table):
 
 
 class BriefTests(unittest.TestCase):
+    def test_daily_and_weekly_each_cover_the_whole_afternoon_reading(self):
+        older = [article(f"旧报道{i}", "2026-12-17", "摘录" * 75) for i in range(15)]
+        for kind, day in (("decision", AT), ("weekly", AT + timedelta(days=1))):
+            with self.subTest(kind=kind):
+                today = str(day.date())
+                state = snapshot([fund(held=True)], older + [article("今天的报道", today)], at=day)
+                instructions, prompt, sources = build(state, kind)
+                for phrase in ("北京时间 14:30", "预览", "今天不操作", "已录持仓", "应有净值日",
+                               "最新相关时政", "来源、日期和编号", "一个学习点", "旧闻只作背景"):
+                    self.assertIn(phrase, instructions)
+                data = json.loads(prompt)
+                self.assertEqual(data["北京时间"][:2], [today, "14:30"])
+                self.assertEqual(data["报告版本"], "正式版")
+                self.assertIn("今天的报道", [s["title"] for s in sources])
+                self.assertGreater(data["近7日新闻"]["省略"], 0)
+                if kind == "weekly":
+                    self.assertIn("代替日报", instructions)
+                    self.assertEqual(data["持仓"]["delayed"], 1)
+                    self.assertTrue(rows(data, "基金")[0]["缺失或滞后"])
+                    self.assertIn("暂停组合操作", instructions)
+
+    def test_preview_and_closed_days_keep_the_report_date_separate_from_the_target(self):
+        for kind, day, hour, minute, version, status in (
+            ("decision", 18, 14, 19, "预览版", "交易中"),
+            ("decision", 18, 14, 20, "正式版", "交易中"),
+            ("decision", 18, 15, 0, "正式版", "已收盘"),
+            ("weekly", 18, 15, 0, "预览版", "已收盘"),
+            ("weekly", 19, 14, 19, "预览版", "休市"),
+            ("weekly", 19, 14, 20, "正式版", "休市"),
+            ("weekly", 20, 9, 0, "正式版", "休市"),
+            ("decision", 20, 14, 19, "预览版", "休市"),
+            ("decision", 20, 14, 20, "正式版", "休市"),
+        ):
+            at = AT.replace(day=day, hour=hour, minute=minute)
+            with self.subTest(kind=kind, at=at):
+                instructions, prompt, _ = build(snapshot(at=at), kind)
+                data = json.loads(prompt)
+                self.assertEqual(data["报告版本"], version)
+                self.assertEqual(data["北京时间"], [str(at.date()), at.strftime("%H:%M"), status])
+                if status != "交易中":
+                    self.assertEqual(data["目标决策日"], "2026-12-21")
+                    self.assertIn("休市日明确今天不交易", instructions)
+                    self.assertIn("已收盘不追溯交易", instructions)
+
     def test_only_relative_metrics_and_no_mutation(self):
         state = snapshot([fund(held=True)])
         original = deepcopy(state)

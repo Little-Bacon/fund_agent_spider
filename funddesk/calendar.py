@@ -2,8 +2,13 @@
 
 from datetime import date, datetime, timedelta, timezone
 
-CHINA = timezone(timedelta(hours=8))
+# Modern China observes UTC+8 year-round. Never inherit the host's local clock.
+CHINA = timezone(timedelta(hours=8), "北京时间")
 DAY = timedelta(days=1)
+REFRESH_AT = "14:10"
+GENERATE_AT = "14:20"
+READ_AT = "14:30"
+NAV_AT = "21:30"
 # https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml
 CLOSURES = {
     2026: [(101, 103), (215, 223), (404, 406), (501, 505), (619, 621),
@@ -21,6 +26,7 @@ def trading_day(d):
 
 
 def calendar(at):
+    at = at.astimezone(CHINA)
     today = at.date()
     minutes = at.hour * 60 + at.minute
     is_open = trading_day(today)
@@ -46,23 +52,22 @@ def calendar(at):
                 verified=all(d.year in CLOSURES for d in (today, target)))
 
 
-def due_slot(at, enhanced=False):
+def is_preview(day: date, hm: str, kind: str):
+    if kind == "weekly":
+        return day.weekday() < 5 or (day.weekday() == 5 and hm < GENERATE_AT)
+    return kind == "decision" and hm < GENERATE_AT
+
+
+def due_slot(at):
     """Return one idempotent refresh slot, including a catch-up on restart."""
+    at = at.astimezone(CHINA)
     today = at.date()
     hm = at.strftime("%H:%M")
-    if enhanced and trading_day(today):
-        if hm >= '21:30':
-            return f"{today} 21:30"
-        if hm >= '14:00':
-            return f"{today} 14:00"
-    if hm >= '14:30' and trading_day(today):
-        return f"{today} 14:30"
-    if hm >= '08:00':
-        return f"{today} 08:00"
-    previous = today - DAY
-    if enhanced and trading_day(previous):
-        return f"{previous} 21:30"
-    return f"{previous} " + ("14:30" if trading_day(previous) else "08:00")
+    if hm < REFRESH_AT:
+        today -= DAY
+        hm = "23:59"
+    slot = NAV_AT if hm >= NAV_AT and trading_day(today) else REFRESH_AT
+    return f"{today} {slot}"
 
 
 def valid_day(value, today):

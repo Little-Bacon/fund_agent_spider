@@ -6,10 +6,10 @@ import threading
 from datetime import timedelta
 
 from . import gpt, review
-from .calendar import now, trading_day
+from .calendar import CHINA, GENERATE_AT, is_preview
 from .store import code_of, encode, get, put
 
-KINDS = {"morning": "财经早报", "decision": "决策复核", "weekly": "每周复盘", "ask": "基金问答"}
+KINDS = {"decision": "每日简报", "weekly": "每周复盘", "morning": "新闻解读", "ask": "基金问答"}
 USD = 1_000_000
 DEFAULT_LIMIT = 20
 
@@ -31,29 +31,22 @@ def initialize(db):
 
 
 def slot_for(at, kind):
+    at = at.astimezone(CHINA)
     day = at.date()
-    hm = at.strftime("%H:%M")
     # Opening a preview early must not cancel a scheduled report with fresher data.
-    preview = ((kind == "decision" and trading_day(day) and hm < "14:20")
-               or (kind == "morning" and hm < "08:15"))
+    preview = is_preview(day, at.strftime("%H:%M"), kind)
     if kind == "weekly":
-        preview = day.weekday() < 5 or (day.weekday() == 5 and hm < "10:00")
         day -= timedelta(days=day.weekday())
     return f"{day}-{kind}" + ("-preview" if preview else "")
 
 
-def scheduled(at):
-    hm = at.strftime("%H:%M")
-    if "08:15" <= hm < "14:00":
-        yield "morning"
-    if trading_day(at.date()) and "14:20" <= hm < "14:55":
-        yield "decision"
-    if at.weekday() >= 5 and hm >= "10:00":
-        yield "weekly"
+def daily_kind(at):
+    """One edition per Beijing day. Saturday's includes the weekly review."""
+    return "weekly" if at.astimezone(CHINA).weekday() == 5 else "decision"
 
 
 def ledger(db, at):
-    month = at.strftime("%Y-%m")
+    month = at.astimezone(CHINA).strftime("%Y-%m")
     totals = db.execute("""
         SELECT count(*), coalesce(sum(charge),0), coalesce(sum(tokens_in),0),
                coalesce(sum(tokens_out),0),
@@ -108,7 +101,7 @@ class Assistant:
                 FROM ai_runs ORDER BY id DESC LIMIT 60""").fetchall()
         key_ok = self.enabled and bool(gpt.load_key())
         return dict(enabled=self.enabled, ready=key_ok, budget=budget, runs=[_public(r) for r in rows],
-                    slots={k: slot_for(at, k) for k in KINDS},
+                    daily_kind=daily_kind(at), slots={k: slot_for(at, k) for k in KINDS},
                     review=review.summary(self.store), costs={k: gpt.ceiling(k) / USD for k in KINDS})
 
     def settings(self, data):
@@ -145,6 +138,7 @@ class Assistant:
             return run.lastrowid, True
 
     def start(self, data, at, automatic=False):
+        at = at.astimezone(CHINA)
         if not self.enabled:
             raise ValueError("服务为本地模式，未启用 GPT")
         key = gpt.load_key()
@@ -172,14 +166,13 @@ class Assistant:
             return dict(id=run_id, cached=not created)
 
     def tick(self, at):
-        if not self.enabled or self.active:
+        at = at.astimezone(CHINA)
+        if not self.enabled or self.active or not GENERATE_AT <= at.strftime("%H:%M") < "14:55":
             return
-        for kind in scheduled(at):
-            try:
-                if not self.start({"kind": kind}, at, automatic=True)["cached"]:
-                    break
-            except ValueError:
-                continue
+        try:
+            self.start({"kind": daily_kind(at)}, at, automatic=True)
+        except ValueError:
+            return
 
     def _work(self, run_id, at):
         body, error, counts, sources = "", "", (0, 0), []

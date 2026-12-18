@@ -73,6 +73,10 @@ function syncLabel(sync) {
 }
 async function load() {
   const data = await request('state');
+  if (state && state.clock.today!==data.clock.today) {
+    aiMode=data.ai.daily_kind;
+    aiRunId=null;
+  }
   state = data;
   selected = current()?.code;
   render();
@@ -86,7 +90,7 @@ function poll(busy) {
       if (document.hidden) return poll(false);
       const sync = await request('status');
       const clockChanged = ['today','expected','status','target'].some(key => sync.clock[key] !== state.clock[key]);
-      const reviewDue = ['08:15','10:00','14:20','14:30'].some(t => sync.clock.time>=t && state.clock.time<t);
+      const reviewDue = ['14:10','14:20','14:30'].some(t => sync.clock.time>=t && state.clock.time<t);
       const hasEstimates = state.funds.some(f => f.estimate);
       if (state.sync.version !== sync.version || clockChanged || reviewDue ||
           (hasEstimates && state.clock.time !== sync.clock.time)) {
@@ -449,7 +453,7 @@ function settings() {
     <div class="hint">以下百分比依次为近 5 日涨幅上限、回撤提醒线、单只仓位提醒线。阈值仅供学习。<br>
       谨慎型　3%　/　5%　/　20%<br>均衡型　5%　/　8%　/　30%<br>积极型　8%　/　12%　/　40%</div>
     <label class="checkbox"><input type="checkbox" name="auto" ${state.auto?'checked':''}>自动刷新与归档日报</label>
-    <small>每天 08:00 自动刷新，交易日 14:30 归档。${state.ai.enabled ? '交易日 14:00 和 21:30 更新行情。关闭自动刷新会同时暂停 GPT 定时任务。' : '交易日 14:30 再次刷新。'}仅在服务运行时生效。</small>
+    <small>北京时间每天 14:10 更新行情和新闻，14:30 归档。交易日 21:30 后台更新净值。${state.ai.enabled ? '关闭自动刷新会同时暂停 GPT 定时任务。' : ''}仅在服务运行时生效。</small>
     <small>持仓和偏好保存在本机，不会自动下单。${state.ai.enabled?'已启用 GPT 服务，可在 AI 投研中设置预算与自动化。':'当前仅本地计算。'}</small>`, '保存设置'));
 }
 function timeNote() {
@@ -525,9 +529,9 @@ function dailyPlan() {
     <button data-act="close" class="primary">完成复核</button></div>`,true);
 }
 function reports() {
-  show('研判日报',`<p>交易日 14:30 自动归档，保留最近 90 份。下载内容可能包含个人持仓信息，请妥善保管。</p>
+  show('研判日报',`<p>每天北京时间 14:30 自动归档，保留最近 90 份。下载内容可能包含个人持仓信息，请妥善保管。</p>
     <button data-act="report" class="primary">${icon('download')}导出当前研判</button>
-    <h3>历史日报</h3>${state.reports.map(d=>`<button data-act="report" class="report-link" data-day="${d}">${d}　${weekday(d)}${icon('download')}</button>`).join('') || '<small>暂无归档，自动刷新开启后会在交易日生成。</small>'}`);
+    <h3>历史日报</h3>${state.reports.map(d=>`<button data-act="report" class="report-link" data-day="${d}">${d}　${weekday(d)}${icon('download')}</button>`).join('') || '<small>暂无归档，开启自动刷新后每天下午生成。</small>'}`);
 }
 function manage(f) {
   show(f.name, `<p>${f.code}　${external(f.source,'查看基金资料')}</p>

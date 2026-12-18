@@ -1,7 +1,7 @@
 """Local, forward-only observations of the daily plan. These are not trades."""
 
 from .analysis import _series
-from .calendar import CHINA, DAY, trading_day
+from .calendar import CHINA, DAY, GENERATE_AT, trading_day
 
 
 def init(db):
@@ -16,7 +16,7 @@ def init(db):
 def record(store, state, at):
     """Freeze the first 14:20–14:59 Beijing plan, including a decision to wait."""
     at = at.astimezone(CHINA)
-    if at.hour != 14 or at.minute < 20 or not trading_day(at.date()):
+    if not GENERATE_AT <= at.strftime("%H:%M") < "15:00" or not trading_day(at.date()):
         return False
     day = str(at.date())
     if state["clock"]["today"] != day:

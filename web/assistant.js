@@ -1,32 +1,34 @@
 'use strict';
 
 // No prompts or credentials are built in the browser. Loading a page only reads saved results.
-const aiNames = {morning:'财经早报', decision:'决策复核', weekly:'每周复盘', ask:'基金问答'};
-const aiTimes = {morning:'每天 08:15', decision:'交易日 14:20', weekly:'周六 10:00'};
+const aiNames = {decision:'每日简报', weekly:'每周复盘', morning:'新闻解读', ask:'基金问答'};
+const aiTimes = {decision:'北京时间 14:30 阅读 · 周六合入周报', weekly:'北京时间周六 14:30 阅读', morning:'按需手动生成'};
 let aiMode, aiRunId, aiDraft='', aiFund='', aiDetail, aiPosting=false;
 const usd = (v, places=4) => '$' + Number(v).toFixed(places);
 const aiModel = m => m.replace('gpt-', 'GPT-').replace('-sol', ' Sol').replace('-astra', ' Astra');
 const aiActive = () => !!(state.sync.generating || state.ai.runs.some(r => r.status==='running'));
 const aiDisabled = () => !state.ai.ready || !state.ai.budget.limit || aiActive() || aiPosting;
-const aiLatest = () => state.ai.runs.find(r=>r.day===state.clock.today && sameSlot(r) && !r.slot.endsWith('-preview'));
+const aiLatest = () => state.ai.runs.find(r=>r.kind===state.ai.daily_kind && r.day===state.clock.today && sameSlot(r) && !r.slot.endsWith('-preview'));
 const missingNews = () => state.news_missing.length
   ? `本次未收录${escape(state.news_missing.join('、'))}的新报道，近期旧报道会保留。 ` : '';
 
 function aiTeaser() {
   const r = aiLatest();
   if (!state.ai.enabled && !r) return '';
-  const label = r ? aiNames[r.kind] : 'AI 投研';
-  let preview = '结合行情、新闻和持仓复核每日计划';
+  const label = aiNames[state.ai.daily_kind];
+  let preview = state.clock.time<'14:30' ? '北京时间 14:30 来看今天的新闻、持仓风险和操作条件' : '今日简报尚未生成，可先查看本地计划';
+  if (!state.auto || !state.ai.budget.auto || !state.ai.budget.limit) preview='定时生成已暂停，可查看本地计划';
   if (!state.ai.ready) preview='未连接模型，继续使用本地研判';
   if (r?.status==='done') preview=r.preview.replace(/^[^\n]{1,26}\n/,'').replaceAll('\n',' ');
   if (r?.status==='running') preview='正在生成，离开页面后也会继续';
-  if (r?.status==='failed') preview=r.error+'，点击查看本地研判';
-  return `<button class="ai-teaser" data-act="ai-read" data-id="${r?.id||''}">
+  if (r?.status==='failed') preview=r.error+'，仍可查看本地计划';
+  return `<button class="ai-teaser" data-act="ai-today">
     ${icon('spark',19)}<b>${label}</b><span>${escape(preview)}</span>
     <strong>${r?'查看详情':'去投研'} ${icon('right',15)}</strong></button>`;
 }
 function selectedRun() {
-  return state.ai.runs.find(r=>r.id===aiRunId) || state.ai.runs.find(r=>r.kind===aiMode);
+  return state.ai.runs.find(r=>r.id===aiRunId) ||
+    state.ai.runs.find(r=>r.kind===aiMode && (aiMode!==state.ai.daily_kind || sameSlot(r)));
 }
 function sameSlot(r) {
   return r && r.kind!=='ask' && r.slot===state.ai.slots[r.kind];
@@ -54,7 +56,8 @@ function aiPanel() {
       <button class="secondary" data-act="plan">查看本地计划 ${icon('arrow',16)}</button>` : '正在打开已保存的分析…'}
     </div>` : `<div class="ai-placeholder">
       ${landscape}<h3>${aiMode==='ask'?'想从哪只基金开始？':'还没有'+aiNames[aiMode]}</h3>
-      <p>${({morning:'梳理财经新闻、行业影响和今天需要查证的指标。',decision:'结合本地条件和已录入的持仓，检查支持与推翻判断的证据。',weekly:'回看过去的判断和随后的净值变化，整理下周的观察清单。',ask:'选择一只基金或整个组合，从趋势、行业或金融概念开始提问。'})[aiMode]}</p>
+      <p>${({morning:'按需梳理财经新闻和行业影响。每日简报已包含重点新闻。',decision:'一份简报看完当日计划、持仓风险、新闻解读和金融知识。',weekly:'结合今日要闻与持仓风险，回看过去的判断和净值变化，整理下周的观察清单。',ask:'选择一只基金或整个组合，从趋势、行业或金融概念开始提问。'})[aiMode]}</p>
+      ${aiMode===state.ai.daily_kind?'<button class="secondary" data-act="plan">查看本地计划</button>':''}
       ${aiMode==='ask'?'<button class="secondary" data-act="ai-focus">写下问题</button>':''}
     </div>`;
   return `<section class="card ai-reader">
@@ -118,7 +121,7 @@ function aiReview() {
 }
 
 function research() {
-  if (!aiMode) aiMode=aiLatest()?.kind || 'morning';
+  if (!aiMode) aiMode=state.ai.daily_kind;
   const note = aiNotice();
   return `${note ? `<div class="hint ai-note">${icon('info',16)} ${note}</div>` : ''}
     <div class="ai-layout">
@@ -169,9 +172,9 @@ function aiSettings() {
     <label>自然月预算（美元）<input name="limit" required type="number" min="0" max="20" step="1" value="${b.limit}"></label>
     <small>0 至 20 美元，设为 0 暂停新调用。按北京时间月初重置，不与 OpenAI 账期或赠额同步。</small>
     <label class="checkbox"><input type="checkbox" name="auto" ${b.auto?'checked':''}>定时生成 GPT 分析</label>
-    <div class="hint">每天 08:15 财经早报<br>交易日 14:20 决策复核<br>周六 10:00 每周复盘，错过后在周日补做</div>
+    <div class="hint">每天只需北京时间 14:30 看一次。<br>14:10 更新行情和新闻，14:20 开始生成简报。周六合并周复盘，每天自动生成一份。</div>
     <small>${state.auto?'':'请先在偏好设置中开启自动刷新。'}定时任务需要服务持续运行、开启自动刷新以及可用的 API 密钥。关闭定时生成仍可手动调用。</small>
-    <small>早报、复核和问答用 Sol，周报用 Astra。按标准价和单次用量上限估算，31 份早报、23 份复核、5 份周报合计约 ${usd(costs.morning*31+costs.decision*23+costs.weekly*5,2)}。另计手动预览、重试和问答。</small>
+    <small>简报和问答用 Sol，周报用 Astra。按标准价和单次用量上限估算，26 份简报、5 份周报合计约 ${usd(costs.decision*26+costs.weekly*5,2)}。手动生成、重试和问答另计。</small>
     <small>按上限预留，每次问答预留 ${usd(costs.ask)}。收到实际用量后结算。未收到可靠用量的请求继续占用预留额。</small>
     <small>会发送代码、权重、收益率、新闻、近期判断和你的问题。持仓表中的金额、份额、单位成本和具体确认日留在服务器。</small>`, '保存设置'));
 }
@@ -203,7 +206,7 @@ async function createAnalysis(kind) {
   const data=kind==='ask'?{kind,code:aiFund,question:aiDraft.trim()}:{kind};
   try {
     const r=await request('ai',data);
-    aiRunId=r.id;
+    aiRunId=kind===state.ai.daily_kind ? null : r.id;
     aiMode=kind;
     if (kind==='ask') aiDraft='';
     aiPosting=false; await load();
@@ -219,8 +222,11 @@ async function aiClick(b) {
     case 'ai-tab':
       aiRunId=null; aiMode=kind;
       goResearch(kind==='ask' && !selectedRun()); break;
+    case 'ai-today':
+      aiRunId=null; aiMode=state.ai.daily_kind;
+      goResearch(); break;
     case 'ai-read':
-      aiRunId=Number(id); aiMode=state.ai.runs.find(r=>r.id===aiRunId)?.kind||'morning';
+      aiRunId=Number(id); aiMode=state.ai.runs.find(r=>r.id===aiRunId)?.kind||state.ai.daily_kind;
       goResearch(); break;
     case 'ai-focus': goResearch(true); break;
     case 'ai-suggest': aiDraft=b.textContent; goResearch(true); break;

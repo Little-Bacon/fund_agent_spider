@@ -9,11 +9,12 @@ from datetime import timedelta
 
 from . import agent, excerpts, market, news, review
 from .analysis import analyze, daily_plan
-from .calendar import calendar, due_slot, now, trading_day
+from .calendar import CHINA, GENERATE_AT, NAV_AT, READ_AT, REFRESH_AT, calendar, due_slot, now, trading_day
 from .store import RISK, get, put
 
 
 def dashboard(store, at):
+    at = at.astimezone(CHINA)
     clock = calendar(at)
     funds, meta, reports = store.read_all()
     risk = meta.get("risk", "balanced")
@@ -77,11 +78,11 @@ def dashboard(store, at):
                                cost=cost, profit=total-cost))
 
 
-def report(data):
+def report(data, edition=""):
     clock = data["clock"]
     p = data["portfolio"]
     lines = [f"# 知基 · 每日研判  {clock['today']}  {clock['time']}（北京时间）", "",
-             f"参考档位 {RISK[data['risk']]} · 下次决策日 {clock['target']} · 建议 14:30 复核",
+             f"参考档位 {RISK[data['risk']]} · 下次决策日 {clock['target']} · 建议 {READ_AT} 复核",
              "普通场外基金通常在开放日 15:00 截止。以基金公告与销售平台为准。",
              "规则分析供学习，无法保证收益。过期净值不产生买卖提示。", ""]
     plan = data["plan"]
@@ -93,6 +94,8 @@ def report(data):
     if p["count"]:
         lines += [f"已录入 {p['count']} 只，已知市值 ¥{p['total']:,.2f}，浮动盈亏 ¥{p['profit']:+,.2f}。",
                   f"缺净值 {p['missing']} 只，净值滞后 {p['delayed']} 只。", ""]
+    if edition:
+        lines.extend([edition, ""])
     for f in data["funds"]:
         a = f["analysis"]
         h = f["latest"]
@@ -182,35 +185,34 @@ class Monitor:
 
     def _run(self, code, slot):
         try:
+            nav_only = bool(slot and slot.endswith(" " + NAV_AT))
             if code:
                 jobs = [code]
             else:
                 with self.store.connect() as db:
-                    jobs = [None, *(r[0] for r in db.execute(
-                        "SELECT code FROM funds ORDER BY position IS NULL, rowid"))]
+                    jobs = [r[0] for r in db.execute("SELECT code FROM funds ORDER BY position IS NULL, rowid")]
+                if not nav_only:
+                    jobs.insert(0, None)  # None requests the news feed.
             with self.lock:
                 self.progress["total"] = len(jobs)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 successes = list(pool.map(self._one, jobs))
             if not code:
-                finished = now()
+                finished = now().astimezone(CHINA)
+                quotes = successes if nav_only else successes[1:]
                 with self.store.connect() as db:
                     put(db, "failed", successes.count(False))
                     if any(successes):
                         put(db, "updated", finished.strftime("%Y-%m-%d %H:%M"))
-                if any(successes[1:]):
+                if any(quotes):
                     state = dashboard(self.store, finished)
                     review.evaluate(self.store, state, finished)
                     with self.store.connect() as db:
                         put(db, "quote_refresh", finished.strftime("%Y-%m-%d %H:%M"))
-                # Archive the first scheduled afternoon review only. Later manual
-                # refreshes cannot overwrite what the user saw at decision time.
-                if slot == f"{finished.date()} 14:30" and any(successes[1:]):
-                    self.store.save_report(str(finished.date()), self.daily_report(finished, state))
                 if slot:
                     with self.store.connect() as db:
                         # One automatic retry if the entire quote feed was unreachable.
-                        if len(jobs) > 1 and not any(successes[1:]) and get(db, "retry_slot") != slot:
+                        if quotes and not any(quotes) and get(db, "retry_slot") != slot:
                             put(db, "retry_slot", slot)
                             put(db, "retry_after", finished.timestamp() + 300)
                         else:
@@ -226,47 +228,49 @@ class Monitor:
                 self.refresh(extra)
 
     def daily_report(self, at, state=None):
-        local = report(state or dashboard(self.store, at))
+        at = at.astimezone(CHINA)
+        slot = agent.slot_for(at, agent.daily_kind(at))
+        edition = ""
         with self.store.connect() as db:
-            rows = db.execute("""SELECT kind,stamp,slot,body,sources FROM ai_runs
-                WHERE stamp LIKE ? AND status='done' AND kind!='ask' ORDER BY id""",
-                (str(at.date()) + " %",)).fetchall()
-        for kind, stamp, slot, body, sources in rows:
-            preview = "（提前预览）" if slot.endswith("-preview") else ""
+            row = db.execute("""SELECT kind,stamp,body,sources FROM ai_runs
+                WHERE slot=? AND status='done' ORDER BY id DESC LIMIT 1""", (slot,)).fetchone()
+        if row and not slot.endswith("-preview"):
+            kind, stamp, body, sources = row
             # Indent untrusted model text to keep Markdown viewers from loading images.
             plain = "\n".join("    " + line for line in body.splitlines())
-            local += f"\n\n## GPT {agent.KINDS[kind]}{preview} · {stamp}\n\n{plain}\n"
+            edition = f"## GPT {agent.KINDS[kind]} · {stamp}（北京时间）\n\n{plain}\n"
             for number, source in enumerate(json.loads(sources), 1):
-                local += (f"\n- [{number}] {source['date']} {source['source']} · "
-                          f"{source['title']}  {source['url']}")
-        return local
+                edition += (f"\n- [{number}] {source['date']} {source['source']} · "
+                            f"{source['title']}  {source['url']}")
+        return report(state or dashboard(self.store, at), edition)
 
     def tick(self):
         if self.offline or self.status()["busy"]:
             return
-        at = now()
+        at = now().astimezone(CHINA)
         today = str(at.date())
         hm = at.strftime("%H:%M")
-        slot = due_slot(at, self.assistant.enabled)
+        slot = due_slot(at)
         with self.store.connect() as db:
             if not get(db, "auto", True):
                 return
             if get(db, "retry_slot") == slot and at.timestamp() < get(db, "retry_after", 0):
                 return
-            if get(db, "slot") != slot:
+            if get(db, "slot", "") < slot:
                 self.refresh(slot=slot)
                 return
             recorded = db.execute("SELECT 1 FROM reviews WHERE day=?", (today,)).fetchone()
             archived = db.execute("SELECT 1 FROM reports WHERE day=?", (today,)).fetchone()
-            refreshed = today + " 14:00" <= get(db, "quote_refresh", "") <= today + " " + hm
-        if trading_day(at.date()):
-            if not recorded and "14:20" <= hm < "15:00":
-                if review.record(self.store, dashboard(self.store, at), at):
-                    self.changed()
-            if self.assistant.enabled and not archived and refreshed and hm >= "14:30":
-                self.store.save_report(today, self.daily_report(at))
+            refreshed = f"{today} {REFRESH_AT}" <= get(db, "quote_refresh", "") <= today + " " + hm
+        if trading_day(at.date()) and not recorded and GENERATE_AT <= hm < "15:00":
+            if review.record(self.store, dashboard(self.store, at), at):
                 self.changed()
         self.assistant.tick(at)
+        # Catch-up at 14:30 may have just launched today's job. Keep local analysis
+        # available while waiting for its result, and never archive the evening NAV as a pre-close call.
+        if not archived and refreshed and READ_AT <= hm < "15:00" and not self.assistant.active:
+            self.store.save_report(today, self.daily_report(at))
+            self.changed()
 
     def run_schedule(self):
         while True:

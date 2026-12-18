@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
@@ -46,17 +46,20 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(holiday["status"], "休市")
 
     def test_refresh_windows(self):
-        self.assertEqual(due_slot(AT.replace(hour=7)), "2026-12-17 14:30")
-        self.assertEqual(due_slot(AT.replace(minute=29)), "2026-12-18 08:00")
-        self.assertEqual(due_slot(AT), "2026-12-18 14:30")
-        self.assertEqual(due_slot(AT + timedelta(days=1)), "2026-12-19 08:00")
+        for hm, expected in (("08:00", "2026-12-17 21:30"), ("14:09", "2026-12-17 21:30"),
+                             ("14:10", "2026-12-18 14:10"), ("14:30", "2026-12-18 14:10"),
+                             ("21:29", "2026-12-18 14:10"), ("21:30", "2026-12-18 21:30")):
+            at = AT.replace(hour=int(hm[:2]), minute=int(hm[3:]))
+            self.assertEqual(due_slot(at), expected)
+            self.assertEqual(due_slot(at.astimezone(timezone.utc)), expected)
+        self.assertEqual(due_slot(AT + timedelta(days=1)), "2026-12-19 14:10")
+        self.assertEqual(due_slot(AT + timedelta(days=1, hours=10)), "2026-12-19 14:10")
 
-    def test_ai_refresh_windows(self):
-        for hm, expected in (("07:59", "2026-12-17 21:30"), ("08:00", "2026-12-18 08:00"),
-                             ("13:59", "2026-12-18 08:00"), ("14:00", "2026-12-18 14:00"),
-                             ("21:29", "2026-12-18 14:00"), ("21:30", "2026-12-18 21:30")):
-            self.assertEqual(due_slot(AT.replace(hour=int(hm[:2]), minute=int(hm[3:])), True), expected)
-        self.assertEqual(due_slot(AT + timedelta(days=1), True), "2026-12-19 08:00")
+    def test_calendar_uses_china_day_at_utc_boundaries(self):
+        self.assertEqual(calendar(AT), calendar(AT.astimezone(timezone.utc)))
+        new_day = calendar(datetime(2026, 12, 18, 16, 1, tzinfo=timezone.utc))
+        self.assertEqual((new_day["today"], new_day["time"], new_day["status"]),
+                         ("2026-12-19", "00:01", "休市"))
 
 
 class EmptyStore(unittest.TestCase):
@@ -267,6 +270,49 @@ class LocalAPITests(EmptyStore):
 
 
 class EnhancedMonitorTests(EmptyStore):
+    def test_one_afternoon_edition_and_quiet_evening_across_weekend(self):
+        self.store.edit("watch", {"code": CODE}, TODAY)
+        monitor = Monitor(self.store, ai=True)
+        def tick(at):
+            clock.return_value = at.astimezone(timezone.utc)
+            monitor.tick()
+
+        with (patch("funddesk.service.now") as clock,
+              patch("funddesk.service.market.fetch", return_value=quote()) as market,
+              patch("funddesk.service.news.fetch", return_value=[news.enrich(dict(ARTICLE, source="测试"))]) as feed,
+              patch("funddesk.service.excerpts.enrich", side_effect=lambda items: items),
+              patch("funddesk.service.time.sleep"),
+              patch.object(monitor, "refresh", side_effect=lambda slot: monitor._run(None, slot)),
+              patch("funddesk.gpt.load_key", return_value="credential-placeholder-only"),
+              patch("funddesk.gpt.generate", return_value=("今日要点", (200, 50), "")) as generate):
+            for i, kind in enumerate(("decision", "weekly", "decision")):
+                day = AT + timedelta(days=i)
+                tick(day.replace(minute=10))
+                tick(day.replace(minute=19))
+                self.assertEqual(generate.call_count, i)
+                tick(day.replace(minute=20))
+                # The worker writes to a temporary database, with all providers stubbed.
+                for _ in range(200):
+                    if not monitor.assistant.active:
+                        break
+                    threading.Event().wait(.01)
+                self.assertIsNone(monitor.assistant.active)
+                self.assertEqual(generate.call_args.args[0], kind)
+                tick(day.replace(minute=29))
+                self.assertEqual(len(self.state()["reports"]), i)
+                tick(day)
+                tick(day.replace(hour=21))
+                tick(day.replace(hour=21, minute=31))
+                self.assertEqual(generate.call_count, i + 1)
+                self.assertEqual(feed.call_count, i + 1)
+                self.assertEqual(market.call_count, i + 2)  # Friday NAV only, no weekend NAV jobs
+                with self.store.connect() as db:
+                    body = db.execute("SELECT body FROM reports WHERE day=?", (str(day.date()),)).fetchone()[0]
+                self.assertIn("14:30（北京时间）", body)
+                self.assertIn("今日要点", body)
+                self.assertEqual(body.count("## GPT"), 1)
+        self.assertEqual(len(review.summary(self.store)["items"]), 1)
+
     def test_partial_news_outage_keeps_recent_articles_from_missing_sources(self):
         monitor = Monitor(self.store, ai=True)
         item = news.enrich(dict(ARTICLE, source="国家发改委"))
@@ -287,9 +333,9 @@ class EnhancedMonitorTests(EmptyStore):
         with (patch("funddesk.service.now", return_value=AT) as clock,
               patch.object(monitor, "_one", side_effect=lambda code: not code),
               patch.object(monitor.assistant, "tick")):
-            monitor._run(None, due_slot(AT, True))
+            monitor._run(None, due_slot(AT))
             clock.return_value = AT + timedelta(minutes=5)
-            monitor._run(None, due_slot(AT, True))
+            monitor._run(None, due_slot(AT))
             monitor.tick()
             self.assertEqual(self.state()["reports"], [])
             self.store.save_quote(CODE, quote())

@@ -4,6 +4,7 @@ import re
 from datetime import date, timedelta
 from math import isfinite
 
+from .calendar import READ_AT, is_preview
 from .gpt import MAX_INPUT_BYTES, SENSITIVE
 from .store import RISK, encode
 
@@ -15,10 +16,15 @@ _GENERAL = """你是知基，帮助个人学习时政、研究场外基金。仅
 旧研判是待检验观点，不等于事实。规则跟踪是决策日后5、20个净值日的基金表现，非模型收益或实际交易。待验证不算失败，历史结果不能预测胜率。
 用易读的中文纯文本，小标题独立成行，短句分段，不用 Markdown 表格、加粗或代码块。"""
 
+_DAILY = f"""写一份供北京时间 {READ_AT} 阅读的完整报告，无需另读晨报。首行写报告日期、快照时间和一句结论。日期和时间取自本次北京时间，勿套用目标决策日或阅读时间。预览版标明预览，只列待复核项。
+先说今天不操作或优先复核哪一只、满足什么条件才考虑行动。全天休市日明确今天不交易，已收盘不追溯交易，这两种情况只列目标决策日的复核条件。日历未核实要提示确认。
+检查已录持仓的主要风险，对照应有净值日和实际净值日。如有刷新失败或数据滞后，指出对结论的影响。未录入持仓时只谈观察。
+精选一两条最新相关时政或财经新闻，给出可核实的事实、来源、日期和编号，说明是否改变判断。快照中没有今日报道就直说，旧闻只作背景。用其中一条讲清一个学习点，无新闻时改用基金规则。"""
+
 _TASKS = {
     "morning": "写晨报，约400字。先列今日优先事项，选一两条重要时政或财经信息解释对组合的潜在影响，列出目标决策日前需查证的信号和风险。",
-    "decision": "写决策简报，约450字。先说目标决策日是否适合操作，优先复核哪一只及原因。与早前研判对照，说明哪些证据改变或维持判断，区分持有、减仓复核、等待和买点观察。已过时点不追溯交易。",
-    "weekly": "写周复盘，约600字。回顾近七天时政和组合风险，对照旧研判及可验证的跟踪结果，举出判断失效或待证的例子。说明样本局限，近5个净值日收益不能当自然周收益。列出下周复核清单。",
+    "decision": _DAILY + "\n写每日决策简报，约450字。区分持有、减仓复核、等待和买点观察。有旧研判时简述判断变化及依据。",
+    "weekly": _DAILY + "\n写周复盘，约600字。周六用这一份代替日报，保留今日结论、持仓检查、新闻和学习点。回顾近七天时政和组合风险，对照旧研判及可验证的跟踪结果，举出判断失效或待证的例子。说明样本局限，近5个净值日收益不能当自然周收益。列出下周复核清单。",
     "ask": "直接回答本次问题，约350字。优先解释指定基金和组合影响。缺少该基金或关键数据时明确指出需要补充什么。仅问概念时用简短例子解释，无须给交易建议。",
 }
 
@@ -67,13 +73,15 @@ def _fund(fund):
 def _news(articles, funds, today):
     since = str(date.fromisoformat(today) - timedelta(days=6))
     recent = {a["title"]: a for a in articles if since <= a["date"] <= today}
-    # Put relevant announcements and themes before the rest of the dated feed.
+    # Keep the top fund context and fresh headlines even if older excerpts fill the budget.
     preferred = [a["title"] for f in funds[:3] for a in f.get("related", ())]
+    fresh = [t for t, a in recent.items() if a["date"] == today and not a.get("cached")]
     excerpts = [t for t, a in recent.items() if a.get("excerpt")]
     by_source = {}
     for title, a in recent.items():
         by_source.setdefault(a["source"], title)
-    titles = dict.fromkeys(preferred[:3] + excerpts + list(by_source.values()) + preferred[3:] + list(recent))
+    titles = dict.fromkeys(preferred[:1] + fresh[:2] + preferred[1:3] + excerpts
+                           + list(by_source.values()) + preferred[3:] + list(recent))
     rows, sources = [], []
     for i, title in enumerate((t for t in titles if t in recent), 1):
         a = recent[title]
@@ -114,6 +122,9 @@ def build(state, kind, question="", code="", history=(), reviews=()) -> tuple[st
         "持仓": {key: portfolio[key] for key in ("count", "missing", "delayed")},
         "本地优先复核": [plan["code"], _text(plan["reason"], 100)],
     }
+    if kind in ("decision", "weekly"):
+        preview = is_preview(date.fromisoformat(today), clock["time"], kind)
+        data["报告版本"] = "预览版" if preview else "正式版"
     if question:
         data["问题"] = question
     if code:
