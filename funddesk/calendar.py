@@ -46,15 +46,22 @@ def calendar(at):
                 verified=all(d.year in CLOSURES for d in (today, target)))
 
 
-def due_slot(at):
+def due_slot(at, enhanced=False):
     """Return one idempotent refresh slot, including a catch-up on restart."""
     today = at.date()
     hm = at.strftime("%H:%M")
+    if enhanced and trading_day(today):
+        if hm >= '21:30':
+            return f"{today} 21:30"
+        if hm >= '14:00':
+            return f"{today} 14:00"
     if hm >= '14:30' and trading_day(today):
         return f"{today} 14:30"
     if hm >= '08:00':
         return f"{today} 08:00"
     previous = today - DAY
+    if enhanced and trading_day(previous):
+        return f"{previous} 21:30"
     return f"{previous} " + ("14:30" if trading_day(previous) else "08:00")
 
 

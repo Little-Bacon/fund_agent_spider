@@ -27,7 +27,7 @@ const paths = {
 function icon(id, size=18) {
   return `<svg class="i i-${id}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${id==='menu' ? 3.5 : 1.8}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[id]}"/></svg>`;
 }
-const pages = {home:'今日看板', holdings:'我的持仓', news:'财经资讯', learn:'投研学堂'};
+const pages = {home:'今日看板', research:'AI 投研', holdings:'我的持仓', news:'财经资讯', learn:'投研学堂'};
 const riskNames = {careful:'谨慎', balanced:'均衡', active:'积极'};
 const num = (n, digits=2) => n == null ? '—' : n.toLocaleString('zh-CN', {
   minimumFractionDigits:digits, maximumFractionDigits:digits
@@ -77,7 +77,7 @@ async function load() {
   selected = current()?.code;
   render();
   syncLabel(data.sync);
-  poll(data.sync.busy);
+  poll(data.sync.busy || !!data.sync.generating);
 }
 function poll(busy) {
   clearTimeout(networkTimer);
@@ -86,16 +86,17 @@ function poll(busy) {
       if (document.hidden) return poll(false);
       const sync = await request('status');
       const clockChanged = ['today','expected','status','target'].some(key => sync.clock[key] !== state.clock[key]);
-      const reviewDue = sync.clock.time >= '14:30' && state.clock.time < '14:30';
+      const reviewDue = ['08:15','10:00','14:20','14:30'].some(t => sync.clock.time>=t && state.clock.time<t);
       const hasEstimates = state.funds.some(f => f.estimate);
       if (state.sync.version !== sync.version || clockChanged || reviewDue ||
           (hasEstimates && state.clock.time !== sync.clock.time)) {
-        if (busy && !sync.busy) notify('刷新结束，请核对净值日期');
+        if (state.sync.busy && !sync.busy) notify('刷新结束，请核对净值日期');
         await load();
       } else {
         state.clock=sync.clock;
+        state.sync=sync;
         syncLabel(sync);
-        poll(sync.busy);
+        poll(sync.busy || !!sync.generating);
       }
     } catch { poll(false); }
   }, busy ? 1500 : 30000);
@@ -280,10 +281,10 @@ function watchlist() {
 function articleCard(i, expanded=false) {
   const item = state.articles[i];
   return `<article>
-    <div class="source"><span>${escape(item.topic)}</span>${escape(item.source)}<time>${item.date===state.clock.today?'今天':item.date}</time></div>
+    <div class="source"><span>${escape(item.topic)}</span>${escape(item.source)}<time>${item.cached?'缓存 · ':''}${item.date===state.clock.today?'今天':item.date}</time></div>
     ${expanded ? `<h3 class="headline">${escape(item.title)}</h3>` :
       `<button class="headline" data-act="article" data-title="${escape(item.title)}">${escape(item.title)}</button>`}
-    ${expanded ? `<p>${escape(item.explanation)}</p><div class="flex between">${external(item.url,'查看原文')}
+    ${expanded ? `${item.excerpt ? `<blockquote>原文摘录　${escape(item.excerpt)}</blockquote>` : ''}<p>${escape(item.explanation)}</p><div class="flex between">${external(item.url,'查看原文')}
       ${item.source==='手动添加' ? `<button class="danger" data-act="delete-news" data-title="${escape(item.title)}">删除</button>` : ''}</div>` : ''}
   </article>`;
 }
@@ -305,7 +306,7 @@ function related(f) {
 function home() {
   const f = current();
   if (!f) return '<section class="card empty">还没有自选基金，点击「添加基金」开始跟踪。</section>';
-  return `<div class="dashboard">${chartCard(f)}${decision(f)}${watchlist()}${related(f)}</div>`;
+  return `${aiTeaser()}<div class="dashboard">${chartCard(f)}${decision(f)}${watchlist()}${related(f)}</div>`;
 }
 
 function holdings() {
@@ -341,7 +342,7 @@ function newsPage() {
   const topics = ['',...new Set(state.articles.map(i => i.topic))];
   return `<section class="card feed">
     <div class="filters">${topics.map(t => `<button class="${topic===t?'on':''}" data-act="topic" data-topic="${escape(t)}">${escape(t||'全部')}</button>`).join('')}</div>
-    <div class="hint">${icon('info',16)}${state.news_error ? '新闻源暂未更新，以下为历史缓存。' : ''}按标题归类，每条附学习提示。仅最近 7 天的报道会关联至研判。</div>
+    <div class="hint">${icon('info',16)}${state.news_error ? '新闻源暂未更新，以下为历史缓存。' : missingNews()}按标题归类，每条附学习提示。仅最近 7 天的报道会关联至研判。</div>
     <div class="feed-grid">${state.articles.map((i,k) => !topic || topic===i.topic ? articleCard(k,true) : '').join('') || '<p class="empty">暂无报道</p>'}</div>
   </section>`;
 }
@@ -382,7 +383,7 @@ function render() {
   page = Object.hasOwn(pages,view) ? view : 'home';
   document.title = pages[page] + ' · 知基';
   $('#nav').innerHTML = Object.entries(pages).map(([id,title]) =>
-    `<a href="#${id}" ${page===id?'aria-current="page"':''}>${icon(id,18)}${title}</a>`).join('');
+    `<a href="#${id}" ${page===id?'aria-current="page"':''}>${icon(id==='research'?'spark':id,18)}${title}</a>`).join('');
   const c = state.clock;
   const action = {home:['add','添加基金'], holdings:['position','录入持仓'], news:['add-news','添加资讯']}[page];
   const today = new Date(c.today + 'T00:00Z');
@@ -394,12 +395,14 @@ function render() {
     </div>
     <div class="page-actions">
     ${page==='home' ? `<button class="secondary" data-act="plan">${icon('calendar',17)}每日计划</button>` : ''}
+    ${page==='research' ? `<button class="secondary" data-act="ai-settings">${icon('settings',16)}预算与自动化</button>` : ''}
     ${action ? `<button class="primary" data-act="${action[0]}">${icon('plus',18)}${action[1]}</button>` : ''}
     </div>
   </div>
   ${state.failed ? `<div class="hint warn">上次同步有 ${state.failed} 项未成功，已保留已有数据。请核对净值及新闻日期。 <button class="link" data-act="refresh">重试</button></div>` : ''}
   ${!c.verified?'<div class="hint">当年完整休市表尚未配置，暂按工作日推算。请核对平台开放日。</div>':''}
-  ${({home,holdings,news:newsPage,learn})[page]()}`;
+  ${({home,research,holdings,news:newsPage,learn})[page]()}`;
+  if (page==='research') openSelectedRun();
   chartObserver?.disconnect();
   if ($('#chart')) {
     chartObserver = new ResizeObserver(drawChart);
@@ -446,8 +449,8 @@ function settings() {
     <div class="hint">以下百分比依次为近 5 日涨幅上限、回撤提醒线、单只仓位提醒线。阈值仅供学习。<br>
       谨慎型　3%　/　5%　/　20%<br>均衡型　5%　/　8%　/　30%<br>积极型　8%　/　12%　/　40%</div>
     <label class="checkbox"><input type="checkbox" name="auto" ${state.auto?'checked':''}>自动刷新与归档日报</label>
-    <small>北京时间每日 08:00 刷新，A 股交易日 14:30 再次刷新并归档。当时未运行会在下次启动时补做最近一次刷新。仅在服务运行时生效。</small>
-    <small>持仓和偏好保存在本机数据库。仅查询公开净值和新闻，无模型调用，不会自动下单。</small>`, '保存设置'));
+    <small>每天 08:00 自动刷新，交易日 14:30 归档。${state.ai.enabled ? '交易日 14:00 和 21:30 更新行情。关闭自动刷新会同时暂停 GPT 定时任务。' : '交易日 14:30 再次刷新。'}仅在服务运行时生效。</small>
+    <small>持仓和偏好保存在本机，不会自动下单。${state.ai.enabled?'已启用 GPT 服务，可在 AI 投研中设置预算与自动化。':'当前仅本地计算。'}</small>`, '保存设置'));
 }
 function timeNote() {
   const c = state.clock;
@@ -466,6 +469,7 @@ function details(f) {
   show('研判详情', `<div class="flex between"><h3>${escape(f.name)} · ${f.code}</h3>${pill(a)}</div>
     <p>净值日期 ${f.latest.date || '暂无'}　${riskNames[state.risk]}型　${external(f.source,'天天基金')}</p>
     <p><b>${escape(a.summary)}</b></p>${timeNote()}
+    <button class="detail-btn" data-act="ai-fund" data-code="${f.code}">${icon('spark',17)}向 GPT 追问这只基金</button>
     <h3>判断依据</h3><ul>${a.reasons.slice(0,-1).map(r=>`<li>${escape(r)}</li>`).join('')}</ul>
     <p>近 20 日年化波动率　${m.volatility==null?'—':num(m.volatility)+'%'}</p>
     <div class="hint">买入观察　${escape(a.entry)}<br>退出观察　${escape(a.exit)}</div>
@@ -507,7 +511,7 @@ function dailyPlan() {
       <div><small>买入观察</small><b>${p.entries} 只</b></div>
     </div>
     ${timeNote()}
-    <h3>${f?'优先复核':'保持观察'}</h3><p>${escape(p.reason)}</p>
+    ${aiTeaser()}<h3>${f?'优先复核':'保持观察'}</h3><p>${escape(p.reason)}</p>
     ${f?`<section class="focus">
       <div class="flex between"><b>${escape(f.name)} · ${f.code}</b>${pill(a)}</div>
       <p>${escape(a.summary)}</p>
@@ -521,7 +525,7 @@ function dailyPlan() {
     <button data-act="close" class="primary">完成复核</button></div>`,true);
 }
 function reports() {
-  show('研判日报',`<p>每日 14:30 刷新后归档，保留最近 90 份。下载内容可能包含个人持仓信息，请妥善保管。</p>
+  show('研判日报',`<p>交易日 14:30 自动归档，保留最近 90 份。下载内容可能包含个人持仓信息，请妥善保管。</p>
     <button data-act="report" class="primary">${icon('download')}导出当前研判</button>
     <h3>历史日报</h3>${state.reports.map(d=>`<button data-act="report" class="report-link" data-day="${d}">${d}　${weekday(d)}${icon('download')}</button>`).join('') || '<small>暂无归档，自动刷新开启后会在交易日生成。</small>'}`);
 }
@@ -535,6 +539,7 @@ function manage(f) {
 
 async function handleClick(b) {
   const {act,code,n,day,key} = b.dataset, f = fundBy(code);
+  if (act.startsWith('ai-')) return aiClick(b);
   switch(act) {
     case 'refresh':
       syncLabel(await request('refresh',{}));
@@ -598,7 +603,8 @@ document.addEventListener('change', e => {
 modal.addEventListener('submit', async e => {
   e.preventDefault();
   const form=e.target, type=form.dataset.type, data=Object.fromEntries(new FormData(form));
-  if (type==='preferences') data.auto = data.auto==='on';
+  if (type==='preferences' || type==='ai-settings') data.auto = data.auto==='on';
+  if (type==='ai-settings') data.limit = Number(data.limit);
   const submit=form.querySelector('[type="submit"]');
   submit.disabled=true;
   try {

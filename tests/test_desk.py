@@ -4,6 +4,7 @@ import base64
 import json
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta
 from http.client import HTTPConnection
@@ -11,10 +12,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app
-from funddesk import news
+from funddesk import news, review
 from funddesk.calendar import CHINA, calendar, due_slot
 from funddesk.service import Monitor, dashboard, report
-from funddesk.store import Store
+from funddesk.store import Store, put
 
 
 AT = datetime(2026, 12, 18, 14, 30, tzinfo=CHINA)  # Friday
@@ -49,6 +50,13 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(due_slot(AT.replace(minute=29)), "2026-12-18 08:00")
         self.assertEqual(due_slot(AT), "2026-12-18 14:30")
         self.assertEqual(due_slot(AT + timedelta(days=1)), "2026-12-19 08:00")
+
+    def test_ai_refresh_windows(self):
+        for hm, expected in (("07:59", "2026-12-17 21:30"), ("08:00", "2026-12-18 08:00"),
+                             ("13:59", "2026-12-18 08:00"), ("14:00", "2026-12-18 14:00"),
+                             ("21:29", "2026-12-18 14:00"), ("21:30", "2026-12-18 21:30")):
+            self.assertEqual(due_slot(AT.replace(hour=int(hm[:2]), minute=int(hm[3:])), True), expected)
+        self.assertEqual(due_slot(AT + timedelta(days=1), True), "2026-12-19 08:00")
 
 
 class EmptyStore(unittest.TestCase):
@@ -179,8 +187,8 @@ class PortfolioTests(EmptyStore):
 
 
 class LocalAPITests(EmptyStore):
-    def start_server(self, password=""):
-        server = app.make_server("127.0.0.1", 0, self.store.path, password=password, offline=True)
+    def start_server(self, password="", offline=True, ai=False):
+        server = app.make_server("127.0.0.1", 0, self.store.path, password=password, offline=offline, ai=ai)
         self.port = server.server_port
         worker = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
         logs = patch.object(app.Handler, "log_message")
@@ -223,8 +231,10 @@ class LocalAPITests(EmptyStore):
         self.assertTrue(self.request("/api/status", headers={"Authorization": auth})["offline"])
 
     def test_offline_api_and_report_retrieval(self):
-        self.start_server()
+        self.start_server(ai=True)
         with patch("app.now", return_value=AT):
+            self.assertFalse(self.request("/api/state")["ai"]["enabled"])
+            self.request("/api/ai", {"kind": "morning"}, status=400)
             self.request("/api/position", POSITION)
             self.request("/api/refresh", {}, status=400)
             self.assertEqual(self.request("/api/state")["portfolio"]["missing"], 1)
@@ -232,6 +242,63 @@ class LocalAPITests(EmptyStore):
             self.request(f"/api/report/{TODAY}", status=404)
             self.store.save_report(str(TODAY), "已归档")
             self.assertEqual(self.request(f"/api/report/{TODAY}")["body"], "已归档")
+
+    def test_ai_http_budget_status_citations_and_no_extra_calls(self):
+        self.start_server(offline=False, ai=True)
+        self.store.edit("news", ARTICLE, TODAY)
+        with (patch("app.now", return_value=AT),
+              patch("funddesk.gpt.load_key", return_value="credential-placeholder-only"),
+              patch("funddesk.gpt.generate", return_value=("今日复核 [1]", (345, 80), "")) as generate):
+            self.request("/api/ai-settings", {"limit": 0, "auto": False})
+            self.request("/api/ai", {"kind": "decision"}, status=400)
+            self.request("/api/ai-settings", {"limit": 2, "auto": True})
+            self.request("/api/ai/123", status=404)
+            task = self.request("/api/ai", {"kind": "decision"})
+            for _ in range(20):
+                row = self.request(f"/api/ai/{task['id']}")
+                if row["status"] != "running":
+                    break
+                time.sleep(.05)
+            self.assertEqual(row["body"], "今日复核 [1]")
+            self.assertTrue(self.request("/api/ai", {"kind": "decision"})["cached"])
+            self.assertEqual(self.request("/api/state")["ai"]["budget"]["calls"], 1)
+            self.assertIn(ARTICLE["url"], self.request("/api/report")["body"].split("## GPT")[1])
+            generate.assert_called_once()
+
+
+class EnhancedMonitorTests(EmptyStore):
+    def test_partial_news_outage_keeps_recent_articles_from_missing_sources(self):
+        monitor = Monitor(self.store, ai=True)
+        item = news.enrich(dict(ARTICLE, source="国家发改委"))
+        old = dict(item, title="上次报道", source="国家统计局", date="2026-12-15")
+        with self.store.connect() as db:
+            put(db, "news", [old, dict(old, title="过期报道", date="2026-12-04")])
+        with (patch("funddesk.service.now", return_value=AT),
+              patch("funddesk.service.news.fetch", return_value=[item]),
+              patch("funddesk.service.time.sleep"),
+              patch("funddesk.service.excerpts.enrich", return_value=[dict(item, excerpt="正文")])):
+            self.assertTrue(monitor._one(None))
+        self.assertIn("国家统计局", self.state()["news_missing"])
+        self.assertEqual(self.state()["articles"], [dict(item, excerpt="正文"), dict(old, cached=True)])
+
+    def test_archive_requires_an_afternoon_quote_refresh(self):
+        self.store.edit("watch", {"code": CODE}, TODAY)
+        monitor = Monitor(self.store, ai=True)
+        with (patch("funddesk.service.now", return_value=AT) as clock,
+              patch.object(monitor, "_one", side_effect=lambda code: not code),
+              patch.object(monitor.assistant, "tick")):
+            monitor._run(None, due_slot(AT, True))
+            clock.return_value = AT + timedelta(minutes=5)
+            monitor._run(None, due_slot(AT, True))
+            monitor.tick()
+            self.assertEqual(self.state()["reports"], [])
+            self.store.save_quote(CODE, quote())
+            with patch.object(monitor, "_one", return_value=True):
+                monitor._run(None, None)
+                monitor.tick()
+                monitor.tick()
+            self.assertEqual(self.state()["reports"], [str(TODAY)])
+            self.assertEqual(len(review.summary(self.store)["items"]), 1)
 
 
 class DecisionTests(EmptyStore):

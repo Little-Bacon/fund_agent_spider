@@ -1,14 +1,15 @@
 """Local fund monitor, refresh worker and point-in-time daily notes."""
 
+import json
 import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
-from . import market, news
+from . import agent, excerpts, market, news, review
 from .analysis import analyze, daily_plan
-from .calendar import calendar, due_slot, now
+from .calendar import calendar, due_slot, now, trading_day
 from .store import RISK, get, put
 
 
@@ -17,8 +18,11 @@ def dashboard(store, at):
     funds, meta, reports = store.read_all()
     risk = meta.get("risk", "balanced")
     articles = [*meta.get("manual", []), *meta.get("news", [])]
-    articles = {i["title"]: i for i in reversed(articles) if i["date"] <= clock["today"]}
-    articles = sorted(articles.values(), key=lambda i: i["date"], reverse=True)
+    by_title = {}
+    for item in articles:
+        if item["date"] <= clock["today"]:
+            by_title.setdefault(item["title"], item)
+    articles = sorted(by_title.values(), key=lambda i: i["date"], reverse=True)
     since = str(at.date() - timedelta(days=6))
     recent = [i for i in articles if i["date"] >= since]
     total = cost = count = missing = delayed = 0
@@ -67,6 +71,7 @@ def dashboard(store, at):
             f["analysis"].update(tone="wait", action="核对持仓", summary=message)
     return dict(clock=clock, risk=risk, auto=meta.get("auto", True),
                 updated=meta.get("updated"), failed=meta.get("failed", 0), news_error=meta.get("news_error"),
+                news_missing=meta.get("news_missing", []),
                 funds=funds, plan=daily_plan(funds), articles=articles, recent=len(recent), reports=reports,
                 portfolio=dict(count=count, missing=missing, delayed=delayed, total=total,
                                cost=cost, profit=total-cost))
@@ -107,17 +112,19 @@ def report(data):
 
 
 class Monitor:
-    """At most two network requests at once. Never block a page load on the feed."""
-    def __init__(self, store, offline=False):
+    """Two feed workers and at most one GPT job, all off the HTTP request path."""
+    def __init__(self, store, offline=False, ai=False):
         self.store = store
         self.offline = offline
         self.lock = threading.Lock()
         self.pending = set()
         self.progress = dict(busy=False, total=0, done=0, offline=offline, version=0)
 
+        self.assistant = agent.Assistant(store, ai and not offline, self.changed)
+
     def status(self):
         with self.lock:
-            return self.progress.copy()
+            return dict(self.progress, generating=self.assistant.active)
 
     def changed(self):
         with self.lock:
@@ -144,8 +151,19 @@ class Monitor:
                 articles = news.fetch()
                 if not articles:
                     raise ValueError("暂无报道")
+                if self.assistant.enabled:
+                    try:
+                        articles = excerpts.enrich(articles)
+                    except Exception as exc:
+                        logging.warning("News excerpts unavailable (%s)", type(exc).__name__)
                 with self.store.connect() as db:
-                    put(db, "news", articles)
+                    received = {item["source"] for item in articles}
+                    missing = [name for name, _, _ in news._SOURCES if name not in received]
+                    since = str(now().date() - timedelta(days=13))
+                    older = [dict(item, cached=True) for item in get(db, "news", [])
+                             if item["source"] in missing and item["date"] >= since]
+                    put(db, "news_missing", missing)
+                    put(db, "news", articles + older)
                     put(db, "news_error", False)
             success = True
         except Exception as exc:
@@ -180,10 +198,15 @@ class Monitor:
                     put(db, "failed", successes.count(False))
                     if any(successes):
                         put(db, "updated", finished.strftime("%Y-%m-%d %H:%M"))
+                if any(successes[1:]):
+                    state = dashboard(self.store, finished)
+                    review.evaluate(self.store, state, finished)
+                    with self.store.connect() as db:
+                        put(db, "quote_refresh", finished.strftime("%Y-%m-%d %H:%M"))
                 # Archive the first scheduled afternoon review only. Later manual
                 # refreshes cannot overwrite what the user saw at decision time.
                 if slot == f"{finished.date()} 14:30" and any(successes[1:]):
-                    self.store.save_report(str(finished.date()), report(dashboard(self.store, finished)))
+                    self.store.save_report(str(finished.date()), self.daily_report(finished, state))
                 if slot:
                     with self.store.connect() as db:
                         # One automatic retry if the entire quote feed was unreachable.
@@ -202,15 +225,48 @@ class Monitor:
             if extra:
                 self.refresh(extra)
 
+    def daily_report(self, at, state=None):
+        local = report(state or dashboard(self.store, at))
+        with self.store.connect() as db:
+            rows = db.execute("""SELECT kind,stamp,slot,body,sources FROM ai_runs
+                WHERE stamp LIKE ? AND status='done' AND kind!='ask' ORDER BY id""",
+                (str(at.date()) + " %",)).fetchall()
+        for kind, stamp, slot, body, sources in rows:
+            preview = "（提前预览）" if slot.endswith("-preview") else ""
+            # Indent untrusted model text to keep Markdown viewers from loading images.
+            plain = "\n".join("    " + line for line in body.splitlines())
+            local += f"\n\n## GPT {agent.KINDS[kind]}{preview} · {stamp}\n\n{plain}\n"
+            for number, source in enumerate(json.loads(sources), 1):
+                local += (f"\n- [{number}] {source['date']} {source['source']} · "
+                          f"{source['title']}  {source['url']}")
+        return local
+
     def tick(self):
         if self.offline or self.status()["busy"]:
             return
-        slot = due_slot(now())
+        at = now()
+        today = str(at.date())
+        hm = at.strftime("%H:%M")
+        slot = due_slot(at, self.assistant.enabled)
         with self.store.connect() as db:
-            if get(db, "retry_slot") == slot and now().timestamp() < get(db, "retry_after", 0):
+            if not get(db, "auto", True):
                 return
-            if get(db, "auto", True) and get(db, "slot") != slot:
+            if get(db, "retry_slot") == slot and at.timestamp() < get(db, "retry_after", 0):
+                return
+            if get(db, "slot") != slot:
                 self.refresh(slot=slot)
+                return
+            recorded = db.execute("SELECT 1 FROM reviews WHERE day=?", (today,)).fetchone()
+            archived = db.execute("SELECT 1 FROM reports WHERE day=?", (today,)).fetchone()
+            refreshed = today + " 14:00" <= get(db, "quote_refresh", "") <= today + " " + hm
+        if trading_day(at.date()):
+            if not recorded and "14:20" <= hm < "15:00":
+                if review.record(self.store, dashboard(self.store, at), at):
+                    self.changed()
+            if self.assistant.enabled and not archived and refreshed and hm >= "14:30":
+                self.store.save_report(today, self.daily_report(at))
+                self.changed()
+        self.assistant.tick(at)
 
     def run_schedule(self):
         while True:
